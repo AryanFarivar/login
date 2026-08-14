@@ -11,6 +11,50 @@ const COOKIE_NAME = "auth_token";
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+// Subscription plans. Prices are in USD; the checkout is settled on-chain (USDC).
+const PLANS = [
+  {
+    id: "starter",
+    name: "Starter",
+    priceUsd: 0,
+    period: "forever",
+    tagline: "Explore AI market research",
+    features: ["Daily market briefings", "5 AI insights / day", "Community access"],
+    highlighted: false,
+  },
+  {
+    id: "pro",
+    name: "Pro",
+    priceUsd: 49,
+    period: "month",
+    tagline: "For active research & analysis",
+    features: [
+      "Unlimited AI insights",
+      "On-chain analytics dashboards",
+      "Custom watchlists & alerts",
+      "Priority support",
+    ],
+    highlighted: true,
+  },
+  {
+    id: "elite",
+    name: "Elite",
+    priceUsd: 149,
+    period: "month",
+    tagline: "Full research suite for teams",
+    features: [
+      "Everything in Pro",
+      "Team seats (up to 5)",
+      "API access",
+      "Dedicated research copilot",
+    ],
+    highlighted: false,
+  },
+];
+
+const findPlan = (id) => PLANS.find((p) => p.id === id);
+const round2 = (n) => Math.round(n * 100) / 100;
+
 export function createApp() {
   const app = express();
 
@@ -115,6 +159,117 @@ export function createApp() {
   app.post("/api/logout", (_req, res) => {
     res.clearCookie(COOKIE_NAME);
     res.json({ ok: true });
+  });
+
+  app.get("/api/plans", (_req, res) => {
+    res.json({ plans: PLANS });
+  });
+
+  const lookupReferral = (code) => {
+    if (!code) return null;
+    return db
+      .prepare(
+        "SELECT code, discount_percent, label FROM referral_codes WHERE code = ? AND active = 1",
+      )
+      .get(String(code).trim().toUpperCase());
+  };
+
+  app.post("/api/referral/validate", (req, res) => {
+    const { code } = req.body ?? {};
+    if (!code || !String(code).trim()) {
+      return res.status(400).json({ error: "Enter a referral code." });
+    }
+    const row = lookupReferral(code);
+    if (!row) {
+      return res.status(404).json({
+        valid: false,
+        error: "That referral code isn't valid or has expired.",
+      });
+    }
+    return res.json({
+      valid: true,
+      code: row.code,
+      discountPercent: row.discount_percent,
+      label: row.label,
+    });
+  });
+
+  app.post("/api/subscription/checkout", authRequired, (req, res) => {
+    const { planId, referralCode, walletAddress, txHash } = req.body ?? {};
+
+    const plan = findPlan(planId);
+    if (!plan) {
+      return res.status(400).json({ error: "Unknown plan selected." });
+    }
+    if (plan.priceUsd === 0) {
+      return res.status(400).json({ error: "The Starter plan is free — no checkout needed." });
+    }
+    if (!walletAddress || !/^0x[a-fA-F0-9]{40}$/.test(String(walletAddress))) {
+      return res.status(400).json({ error: "A connected wallet address is required." });
+    }
+
+    let discountPercent = 0;
+    let appliedCode = null;
+    if (referralCode && String(referralCode).trim()) {
+      const row = lookupReferral(referralCode);
+      if (!row) {
+        return res.status(400).json({ error: "The referral code is no longer valid." });
+      }
+      discountPercent = row.discount_percent;
+      appliedCode = row.code;
+    }
+
+    const basePrice = plan.priceUsd;
+    const finalPrice = round2(basePrice * (1 - discountPercent / 100));
+
+    // On-chain settlement is simulated here; a real integration would verify
+    // the transaction receipt for `txHash` before persisting the subscription.
+    const confirmedTx =
+      txHash && /^0x[a-fA-F0-9]{6,}$/.test(String(txHash))
+        ? String(txHash)
+        : "0x" +
+          Array.from({ length: 64 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
+
+    const info = db
+      .prepare(
+        `INSERT INTO subscriptions
+           (user_id, plan_id, referral_code, discount_percent, base_price_usd, final_price_usd, wallet_address, tx_hash)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        req.user.id,
+        plan.id,
+        appliedCode,
+        discountPercent,
+        basePrice,
+        finalPrice,
+        String(walletAddress),
+        confirmedTx,
+      );
+
+    const row = db.prepare("SELECT * FROM subscriptions WHERE id = ?").get(info.lastInsertRowid);
+
+    return res.status(201).json({
+      subscription: {
+        id: row.id,
+        plan: { id: plan.id, name: plan.name, period: plan.period },
+        referralCode: row.referral_code,
+        discountPercent: row.discount_percent,
+        basePriceUsd: row.base_price_usd,
+        finalPriceUsd: row.final_price_usd,
+        walletAddress: row.wallet_address,
+        txHash: row.tx_hash,
+        status: row.status,
+        createdAt: row.created_at,
+      },
+    });
+  });
+
+  app.get("/api/subscriptions", authRequired, (req, res) => {
+    const rows = db
+      .prepare("SELECT * FROM subscriptions WHERE user_id = ? ORDER BY id DESC")
+      .all(req.user.id);
+    res.json({ subscriptions: rows });
   });
 
   return app;
